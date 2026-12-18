@@ -1,0 +1,1959 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 739b0dc..400e8f0 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -32,6 +32,7 @@ endif()
+ add_subdirectory(piam)            # AM audio
+ add_subdirectory(pichirp)         # Moving carrier (chirp)
+ add_subdirectory(pidvb)           # DVB digital television
++add_subdirectory(piflex)          # FLEX pager call
+ add_subdirectory(pifmrds)         # WFM audio with RDS
+ add_subdirectory(pifoxhunt)       # Fox hunting (ARDF) transmitter
+ add_subdirectory(pifsq)           # FSQ text message
+diff --git a/src/piflex/CMakeLists.txt b/src/piflex/CMakeLists.txt
+new file mode 100644
+index 0000000..9a8a840
+--- /dev/null
++++ b/src/piflex/CMakeLists.txt
+@@ -0,0 +1,24 @@
++# Author: Ihar Yatsevich <igor.nikolaevich.96@gmail.com>
++# Date: 11.12.2026
++# License: GPL-3.0
++# Fork: https://github.com/IgrikXD/rpitx-ui
++# RF transmitter for Raspberry Pi with improved UI functionality, built with CMake.
++
++# ----------------------------------------------------------
++# FLEX pager call via librpitx ngfmdmasync (encoder bundled in tinyflex.h)
++# ----------------------------------------------------------
++set(MODULE_NAME piflex)
++
++add_executable(${MODULE_NAME}
++    piflex.cpp
++)
++target_link_libraries(${MODULE_NAME}
++    PRIVATE
++        rpitx_cli_utils
++        rpitx_clock_utils
++        rpitx_dma_utils
++        rpitx_runtime_utils
++        librpitx::librpitx
++)
++
++install(TARGETS ${MODULE_NAME} RUNTIME DESTINATION bin)
+diff --git a/src/piflex/piflex.cpp b/src/piflex/piflex.cpp
+new file mode 100644
+index 0000000..e7e0634
+--- /dev/null
++++ b/src/piflex/piflex.cpp
+@@ -0,0 +1,395 @@
++/**
++ * @file piflex.cpp
++ * @brief FLEX pager transmitter implementation.
++ *
++ * Calls a pager in the FLEX protocol: a 1600 bps 2-FSK transmission with the two
++ * tones 4.8 kHz to either side of the requested frequency. The message (and the
++ * full single-frame packet around it) is encoded by the bundled single-header
++ * tinyflex library into a raw bit stream, whose bytes are then queued to the
++ * librpitx ngfmdmasync DMA engine bit by bit, from the most significant one on.
++ * Transmission ends with the packet, or on a stop signal (SIGTERM, SIGINT, SIGQUIT, SIGPIPE or SIGHUP).
++ *
++ * @note Usage: piflex --freq <Hz> --capcode <capcode> [--message "<text>"] [--type alphanumeric|numeric|tone-only]
++ *               [--mail-drop] [--invert] [-h | --help]
++ *   - --freq       Carrier frequency in Hz, the centre of the two tones
++ *   - --capcode    Pager capcode in decimal: short address 1 - 1933312 or long address 2101249 - 4297068542
++ *   - --message    Message to transmit (quote multi-word strings); none for a tone-only call
++ *   - --type       Message type: alphanumeric (default) | numeric | tone-only
++ *   - --mail-drop  Set the Mail Drop Flag of the message (alphanumeric messages)
++ *   - --invert     Swap the two tones for a pager that decodes the inverted polarity
++ *   - -h, --help   Print this help message and exit
++ *
++ * @copyright GPL-3.0
++ * @see https://github.com/IgrikXD/rpitx-ui
++ * @note RF transmitter for Raspberry Pi, adapted from the pipocsag module.
++ */
++
++#include "piflex.h"
++
++#include <librpitx/librpitx.h>
++
++#include <CLI/CLI.hpp>
++#include <algorithm>
++#include <atomic>
++#include <charconv>
++#include <cstddef>
++#include <exception>
++#include <iostream>
++#include <optional>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <vector>
++
++#include "carrier_pll.h"
++#include "cli_common.h"
++#include "cli_decimal_text.h"
++#include "cli_validators.h"
++#include "dma_transmission.h"
++#include "pll_loop_gains.h"
++#include "realtime_scheduling.h"
++#include "stop_signals.h"
++#include "transmitter_lock.h"
++#include "tinyflex.h"
++
++namespace piflex {
++    namespace {
++        /**
++         * @brief Atomic shutdown flag accessed from a signal handler.
++         *
++         * Uses int (not bool) because std::atomic<bool> is not always lock-free
++         * on 32-bit ARMv6 (default Raspberry Pi OS 32-bit target). The
++         * static_assert below fails fast on any platform where the chosen type
++         * is not lock-free.
++         */
++        std::atomic<int> running{1};
++        static_assert(std::atomic<int>::is_always_lock_free,
++                      "std::atomic<int> must be lock-free for signal-handler access");
++
++        /**
++         * @brief Parse a pager capcode written in decimal notation.
++         *
++         * Pager capcodes may be written with leading zeros, which the integer
++         * conversion of CLI11 would read as an octal prefix.
++         *
++         * @return Capcode, or std::nullopt if text is not a decimal number of 64 bits.
++         */
++        [[nodiscard]] std::optional<uint64_t> parseCapcode(std::string_view text) noexcept {
++            uint64_t capcode{};
++            const auto last{text.data() + text.size()};
++            if (const auto [ptr, ec]{std::from_chars(text.data(), last, capcode)}; ec != std::errc{} || ptr != last) {
++                return std::nullopt;
++            }
++            return capcode;
++        }
++
++        /**
++         * @brief Whether the format of type can carry every character of message.
++         *
++         * The alphanumeric format has the 7-bit characters of ASCII; the numeric
++         * format has the digits, the space, "U" (urgency), "-" and the brackets
++         * "[ ]". A tone-only call has no message.
++         */
++        [[nodiscard]] bool isEncodable(MessageType type, std::string_view message) noexcept {
++            switch (type) {
++                case MessageType::Alphanumeric:
++                    return !message.empty() && message.size() <= MAX_CHARS_ALPHA &&
++                           std::ranges::all_of(message, [](char ch) {
++                               return (static_cast<unsigned char>(ch) >> 7) == 0;
++                           });
++                case MessageType::Numeric:
++                    return !message.empty() && message.size() <= MAX_CHARS_NUMERIC &&
++                           is_valid_numeric_message(message.data()) != 0;
++                case MessageType::ToneOnly:
++                    return message.empty();
++            }
++            return false;
++        }
++
++        /**
++         * @brief Fill samples with the frequency samples of one byte of the bit stream, sent from bit 7 on.
++         *
++         * Every bit takes an equal share of the samples: a 1 is the tone at oneDeviation, a 0 the opposite one.
++         */
++        void modulateByte(uint8_t byte, float oneDeviation, std::span<float> samples) {
++            const auto bitSamples{static_cast<std::ptrdiff_t>(samples.size() / BYTE_BITS)};
++            auto sample{samples.begin()};
++            for (int bit{BYTE_BITS - 1}; bit >= 0; --bit) {
++                sample = std::fill_n(sample, bitSamples, ((byte >> bit) & 1U) != 0 ? oneDeviation : -oneDeviation);
++            }
++        }
++
++        /**
++         * @brief Encode a pager call as the raw bytes of one FLEX packet.
++         *
++         * @throws std::invalid_argument when tinyflex refuses the capcode or the message.
++         */
++        [[nodiscard]] std::vector<uint8_t> encodeFlexMessage(const FlexParameters& params) {
++            std::vector<uint8_t> packet(FLEX_BUFFER_SIZE);
++            size_t size{0};
++            int error{0};
++
++            struct tf_message_config config;
++            config.mail_drop = params.mailDrop ? 1 : 0;
++            config.roaming = params.roam ? 1 : 0;
++            config.frame = params.frame >= 0 ? static_cast<uint8_t>(params.frame) : 255;
++            config.ers = params.ers ? 1 : 0;
++            config.network_addr = params.networkAddr;
++            config.nid_mult = static_cast<uint8_t>(params.nidMult);
++            config.nid_svc = static_cast<uint8_t>(params.nidSvc);
++            config.nid_tmf = static_cast<uint8_t>(params.nidTmf);
++            config.ssid_enable = params.ssidEnable ? 1 : 0;
++            config.ssid_country = static_cast<uint16_t>(params.ssidCountry);
++            config.ssid_lid = static_cast<uint16_t>(params.ssidLid);
++            config.ssid_zone = static_cast<uint8_t>(params.ssidZone);
++
++            if (params.type == MessageType::Alphanumeric) {
++                size = tf_encode_flex_message_ex(params.message.c_str(), params.capCode, packet.data(),
++                                                 packet.size(), &error, &config);
++            } else if (params.type == MessageType::Numeric) {
++                size = tf_encode_flex_numeric_message_ex(params.message.c_str(), params.capCode, packet.data(),
++                                                         packet.size(), &error, &config);
++            } else {
++                size = tf_encode_flex_tone_only_msg_ex(params.capCode, packet.data(), packet.size(), &error, &config);
++            }
++
++            if (error != 0) {
++                throw std::invalid_argument{"the capcode or the message cannot be encoded (tinyflex error " +
++                                            std::to_string(error) + ")"};
++            }
++            packet.resize(size);
++            return packet;
++        }
++
++        /**
++         * @brief Encode one scan frame carrying multiple capcodes.
++         *
++         * Each capcode is paired with a 7-digit numeric message equal to the
++         * capcode, so the matching pager displays its own capcode.
++         *
++         * @throws std::invalid_argument when the frame/capcodes cannot be encoded.
++         */
++        [[nodiscard]] std::vector<uint8_t> encodeFlexScan(const FlexParameters& params) {
++            std::vector<uint8_t> packet(FLEX_BUFFER_SIZE);
++            const size_t size{tf_encode_flex_scan_frame(static_cast<uint32_t>(params.scanFrame),
++                                                        params.scanCaps.data(), params.scanCaps.size(), params.ers ? 1 : 0,
++                                                        packet.data(), packet.size())};
++            if (size == 0) {
++                throw std::invalid_argument{"the scan frame cannot be encoded (too many capcodes or invalid frame)"};
++            }
++            packet.resize(size);
++            return packet;
++        }
++    }  // namespace
++
++    void handleSignal([[maybe_unused]] int sig) {
++        running.store(0, std::memory_order_relaxed);
++    }
++
++    rpitx::cli::ParseResult parseArgs(int argc, char* argv[], FlexParameters& params) {
++        CLI::App app{"FLEX pager transmitter (pager call -> librpitx ngfmdmasync)"};
++
++        std::string transmissionFrequencyText;
++        app.add_option("--freq", transmissionFrequencyText, "Carrier frequency in Hz, the centre of the two tones")
++            ->required()
++            ->check(rpitx::cli::validators::frequencyHz());
++        const std::string capcodeRange{"1 - 1933312 (short), 2009088 - 2029599 (info/net), or 2101249 - 4297068542 (long)"};
++        std::string capcodeText;
++        app.add_option("--capcode", capcodeText, "Pager capcode in decimal notation: " + capcodeRange);
++        const auto* messageOption{app.add_option(
++            "--message",
++            params.message,
++            "Message to transmit (quote multi-word strings, e.g. --message \"Hello world\"): 7-bit ASCII with "
++            "--type alphanumeric, digits, space, U, - and the brackets [ ] with --type numeric, none with "
++            "--type tone-only")};
++
++        const std::vector<std::string> typeNames{TYPE_NAMES.begin(), TYPE_NAMES.end()};
++        std::string type{typeName(params.type)};
++        app.add_option("--type", type, "Message type: alphanumeric (default) | numeric | tone-only (no message)")
++            ->transform(CLI::IsMember(typeNames, CLI::ignore_case).description(""));
++        app.add_flag("--mail-drop", params.mailDrop, "Set the Mail Drop Flag of the message (alphanumeric only)");
++        app.add_flag("--roam",
++                     params.roam,
++                     "Advertise roaming support (FIW n bit): enable for 24B roaming pagers so their "
++                     "Universal/SSID address scopes are active");
++        app.add_option("--frame",
++                       params.frame,
++                       "Base frame 0-127 (auto-derived from the capcode by default; override only if the "
++                       "pager is programmed for a non-derived frame)")
++            ->check(CLI::Range(0, 127));
++        app.add_flag("--ers",
++                     params.ers,
++                     "Send the Emergency Re-Synchronization preamble (useful to wake a collapsed pager; "
++                     "leave off for an already-synced pager on its base frame)");
++        app.add_option("--nid",
++                       params.networkAddr,
++                       "Network Address / NID (2025472-2029567) to send in the address field so the pager "
++                       "recognises its home network (0 = don't send)")
++            ->check(CLI::Range(2025472, 2029567));
++        app.add_option("--nid-mult", params.nidMult, "NID Multiplier (0-7, default 0)")->check(CLI::Range(0, 7));
++        app.add_option("--nid-svc", params.nidSvc, "NID Service Area (0-31, default 0)")->check(CLI::Range(0, 31));
++        app.add_option("--nid-tmf", params.nidTmf, "NID Traffic Management Flag (0-15, default 0xF = all traffic)")
++            ->check(CLI::Range(0, 15));
++        app.add_flag("--ssid", params.ssidEnable, "Send the SSID (Simulcast System ID) block information words");
++        app.add_option("--ssid-country", params.ssidCountry, "SSID Country Code (0-1023)")->check(CLI::Range(0, 1023));
++        app.add_option("--ssid-lid", params.ssidLid, "SSID Local ID (0-511)")->check(CLI::Range(0, 511));
++        app.add_option("--ssid-zone", params.ssidZone, "SSID Coverage Zone (0-31)")->check(CLI::Range(0, 31));
++        app.add_flag("--invert",
++                     params.invert,
++                     "Swap the two tones (a 1 above the carrier, a 0 below it) for a pager that decodes the "
++                     "inverted polarity");
++        app.add_option("--scan-frame",
++                       params.scanFrame,
++                       "Scan mode: frame 0-127 to scan (unknown capcode, known frame)")
++            ->check(CLI::Range(0, 127));
++        app.add_option("--scan-cap",
++                       params.scanCaps,
++                       "Scan mode: a capcode to place in the scan frame (repeatable, up to 21 per frame)")
++            ->check(CLI::Range(1, 2097151));
++
++        if (const auto result{rpitx::cli::parseCliApp(app, argc, argv)}; result != rpitx::cli::ParseResult::Ok) {
++            return result;
++        }
++
++        const bool scanMode{params.scanFrame >= 0 || !params.scanCaps.empty()};
++        if (scanMode) {
++            if (params.scanFrame < 0 || params.scanCaps.empty()) {
++                std::cerr << "[ERROR] --scan-frame and at least one --scan-cap are required in scan mode!" << std::endl;
++                return rpitx::cli::ParseResult::Error;
++            }
++        } else {
++            if (capcodeText.empty()) {
++                std::cerr << "[ERROR] --capcode is required (or use --scan-frame for scan mode)!" << std::endl;
++                return rpitx::cli::ParseResult::Error;
++            }
++            const auto capcode{parseCapcode(capcodeText)};
++            int isLong{0};
++            if (capcode == std::nullopt || is_capcode_valid(capcode.value(), &isLong) == 0) {
++                std::cerr << "[ERROR] --capcode must be a pager capcode in decimal notation: " << capcodeRange << "!"
++                          << std::endl;
++                return rpitx::cli::ParseResult::Error;
++            }
++            params.capCode = capcode.value();
++
++            // Position of a parsed name in its table.
++            const auto position{[](const std::vector<std::string>& names, const std::string& name) {
++                return static_cast<std::size_t>(std::ranges::find(names, name) - names.begin());
++            }};
++            params.type = static_cast<MessageType>(position(typeNames, type));
++
++            if (params.type == MessageType::ToneOnly) {
++                // A tone-only call carries no message.
++                if (messageOption->count() > 0) {
++                    std::cerr << "[ERROR] --message is not valid with --type tone-only!" << std::endl;
++                    return rpitx::cli::ParseResult::Error;
++                }
++            } else if (params.message.empty()) {
++                std::cerr << "[ERROR] --type " << typeName(params.type) << " requires a non-empty --message!" << std::endl;
++                return rpitx::cli::ParseResult::Error;
++            } else if (isEncodable(params.type, params.message) == false) {
++                std::cerr << "[ERROR] --message must contain only "
++                          << (params.type == MessageType::Numeric
++                                  ? "digits, spaces, U, - and brackets (up to 41 characters)"
++                                  : "7-bit ASCII characters (up to 248 characters)")
++                          << " with --type " << typeName(params.type) << "!" << std::endl;
++                return rpitx::cli::ParseResult::Error;
++            }
++        }
++
++        return rpitx::cli::assignFrequencyHz(transmissionFrequencyText, params.transmissionFrequency);
++    }
++
++    int run(int argc, char* argv[]) {
++        FlexParameters params;
++        // No default branch: ParseResult is closed-set, so -Wswitch flags any future
++        // enumerator that forgets to update this dispatch.
++        switch (parseArgs(argc, argv, params)) {
++            case rpitx::cli::ParseResult::Ok:
++                break;
++            case rpitx::cli::ParseResult::Help:
++                return 0;
++            case rpitx::cli::ParseResult::Error:
++                return 1;
++        }
++
++        // Refuse to start while another transmitter is active; the lock is held until the hardware is released.
++        const rpitx::runtime::TransmitterLock transmitterLock;
++
++        // Real-time scheduling: keep the DMA buffer fed while other processes load the CPU.
++        rpitx::runtime::enableRealtimeScheduling();
++
++        // Wrap the encoding, DMA construction and the transmission loop in a try / catch:
++        // checkCarrierPll refuses the PLL settings the board cannot run and
++        // checkCarrierBand a carrier whose tones cross an integer step of the
++        // PLL multiplier. A stray throw escaping main would terminate via
++        // std::terminate without the destructor of ngfmdmasync stopping the
++        // DMA engine and the clock generator.
++        try {
++            const auto packet{params.scanFrame >= 0 ? encodeFlexScan(params) : encodeFlexMessage(params)};
++
++            if (params.scanFrame >= 0) {
++                std::cout << "piflex: scan frame=" << params.scanFrame << ", capcodes=" << params.scanCaps.size()
++                          << ", carrier=" << params.transmissionFrequency << " Hz"
++                          << ", polarity=" << (params.invert ? "inverted" : "normal") << ", transmission_time="
++                          << rpitx::cli::secondsText(static_cast<double>(packet.size() * BYTE_BITS) / BIT_RATE) << " s"
++                          << std::endl;
++            } else {
++                std::cout << "piflex: carrier=" << params.transmissionFrequency << " Hz, type=" << typeName(params.type)
++                          << ", capcode=" << params.capCode
++                          << ", frame=" << (params.frame >= 0 ? std::to_string(params.frame) : "auto")
++                          << ", roaming=" << (params.roam ? "on" : "off")
++                          << ", ers=" << (params.ers ? "on" : "off")
++                          << ", polarity=" << (params.invert ? "inverted" : "normal") << ", transmission_time="
++                          << rpitx::cli::secondsText(static_cast<double>(packet.size() * BYTE_BITS) / BIT_RATE) << " s"
++                          << std::endl;
++            }
++
++            // Stop signals: end the transmission cleanly, also when the terminal closes.
++            rpitx::runtime::installStopSignalHandlers(handleSignal);
++            // Refuse the carriers the board cannot run before the engine programs the PLL unguarded.
++            rpitx::clock::checkCarrierPll(params.transmissionFrequency, SAMPLE_RATE);
++            // Loop gains of the carrier PLL for this transmission; the found ones are set again after the engine.
++            const rpitx::clock::ScopedCarrierPllLoopGains loopGains{DMA_CHANNEL};
++            ngfmdmasync dma{params.transmissionFrequency, SAMPLE_RATE, DMA_CHANNEL, DMA_FIFO_SIZE};
++            // Refuse the carriers at which the two tones lie on different sides of an integer step of the PLL
++            // multiplier.
++            rpitx::clock::checkCarrierBand(dma, params.transmissionFrequency, DEVIATION_HZ);
++            // The idle samples around the transmission are the tone of a 1.
++            const float oneDeviation{params.invert ? DEVIATION_HZ : -DEVIATION_HZ};
++            // Slot 0 and the start-up burst of the engine get idle samples, so the first sample reaches the air.
++            rpitx::dma::startTransmission(dma, SAMPLE_RATE, oneDeviation);
++
++            // Queue the packet in the DMA engine byte by byte, until a stop is requested.
++            std::vector<float> samples(static_cast<std::size_t>(BYTE_BITS) * (SAMPLE_RATE / BIT_RATE));
++            for (const uint8_t byte: packet) {
++                if (running.load(std::memory_order_relaxed) == 0) {
++                    break;
++                }
++                modulateByte(byte, oneDeviation, samples);
++                // SetFrequencySamples blocks until the samples are in the DMA FIFO (see
++                // ngfmdmasync.cpp upstream), so no manual pacing is needed here.
++                dma.SetFrequencySamples(samples.data(), samples.size());
++            }
++
++            // The queued bytes are transmitted when the transmission ended by itself, discarded on a stop request.
++            const bool transmissionEnded{running.load(std::memory_order_relaxed) != 0};
++            rpitx::dma::stopTransmission(dma, oneDeviation, transmissionEnded);
++        } catch (const std::exception& e) {
++            std::cerr << "[ERROR] piflex: " << e.what() << std::endl;
++            return 1;
++        }
++        std::cout << "piflex: transmission stopped." << std::endl;
++        return 0;
++    }
++}  // namespace piflex
++
++int main(int argc, char* argv[]) {
++    try {
++        return piflex::run(argc, argv);
++    } catch (const std::exception& e) {
++        std::cerr << "[ERROR] piflex: " << e.what() << std::endl;
++        return 1;
++    }
++}
+diff --git a/src/piflex/piflex.h b/src/piflex/piflex.h
+new file mode 100644
+index 0000000..04bc8de
+--- /dev/null
++++ b/src/piflex/piflex.h
+@@ -0,0 +1,113 @@
++/**
++ * @file piflex.h
++ * @brief CLI/runtime declarations for the FLEX pager transmitter.
++ *
++ * @copyright GPL-3.0
++ * @see https://github.com/IgrikXD/rpitx-ui
++ * @note RF transmitter for Raspberry Pi, adapted from the pipocsag module.
++ */
++
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "cli_parse_result.h"
++
++namespace piflex {
++    /**
++     * @brief DMA sample buffer depth.
++     */
++    inline constexpr uint32_t DMA_FIFO_SIZE{8192};
++
++    /**
++     * @brief Requested DMA channel; librpitx overrides it (channel 7 on BCM2711, 14 on the earlier SoCs).
++     */
++    inline constexpr int DMA_CHANNEL{14};
++
++    /**
++     * @brief DMA sample rate in Hz; 1600 divides it into a whole number of samples per bit.
++     */
++    inline constexpr uint32_t SAMPLE_RATE{38'400};
++
++    /**
++     * @brief FLEX bit rate in bit/s: the only rate of the FLEX protocol.
++     */
++    inline constexpr uint32_t BIT_RATE{1'600};
++
++    /**
++     * @brief Number of bits in one byte of the FLEX bit stream.
++     */
++    inline constexpr int BYTE_BITS{8};
++
++    /**
++     * @brief Frequency deviation of the two FSK tones from the carrier in Hz (FLEX section 3.1).
++     */
++    inline constexpr float DEVIATION_HZ{4'800.0F};
++
++    /**
++     * @brief Format of the message that follows the address of a pager.
++     */
++    enum class MessageType : uint8_t {
++        Alphanumeric,  ///< Alphanumeric format, 7 bits per character.
++        Numeric,       ///< Numeric format (0-9 -_[] space U), 4 bits per character.
++        ToneOnly,      ///< No message: the pager only alerts.
++    };
++
++    /**
++     * @brief FLEX parameters extracted from argv.
++     */
++    struct FlexParameters {
++        uint64_t transmissionFrequency{0};
++        uint64_t capCode{0};
++        MessageType type{MessageType::Alphanumeric};  ///< Default to an alphanumeric message.
++        std::string message;
++        bool mailDrop{false};  ///< Set the Mail Drop Flag of the FLEX message.
++        bool roam{false};      ///< Advertise roaming support (FIW n bit) for 24B roaming pagers.
++        int frame{-1};         ///< Base frame 0-127, or -1 to auto-derive from the capcode.
++        bool ers{false};       ///< Send the Emergency Re-Synchronization preamble.
++        uint32_t networkAddr{0};  ///< Network Address (NID) 2025472-2029567, or 0 = none.
++        int nidMult{0};           ///< NID Multiplier 0-7.
++        int nidSvc{0};            ///< NID Service Area 0-31.
++        int nidTmf{0xF};          ///< NID Traffic Management Flag 0-15 (default 0xF = all traffic).
++        bool ssidEnable{false};   ///< Send the SSID block information words.
++        int ssidCountry{0};       ///< SSID Country Code 0-1023.
++        int ssidLid{0};           ///< SSID Local ID 0-511.
++        int ssidZone{0};          ///< SSID Coverage Zone 0-31.
++        bool invert{false};    ///< Swap the two tones: a 1 above the carrier, a 0 below it.
++        int scanFrame{-1};     ///< Scan mode: frame 0-127 to scan, or -1 = not scanning.
++        std::vector<uint32_t> scanCaps;  ///< Scan mode: capcodes to place in the scan frame.
++    };
++
++    /**
++     * @brief --type values, in the order of MessageType.
++     */
++    inline constexpr std::array<std::string_view, 3> TYPE_NAMES{"alphanumeric", "numeric", "tone-only"};
++
++    /**
++     * @brief Display name for a MessageType (matches the --type CLI value).
++     */
++    [[nodiscard]] constexpr std::string_view typeName(MessageType type) noexcept {
++        return TYPE_NAMES[static_cast<std::size_t>(type)];
++    }
++
++    /**
++     * @brief Signal handler for SIGTERM and SIGINT.
++     * @param sig Signal number.
++     */
++    void handleSignal(int sig);
++
++    /**
++     * @brief Parse and validate command-line arguments via CLI11.
++     */
++    [[nodiscard]] rpitx::cli::ParseResult parseArgs(int argc, char* argv[], FlexParameters& params);
++
++    /**
++     * @brief Run the FLEX transmitter.
++     */
++    [[nodiscard]] int run(int argc, char* argv[]);
++}  // namespace piflex
+diff --git a/src/piflex/tinyflex.h b/src/piflex/tinyflex.h
+new file mode 100644
+index 0000000..f37e545
+--- /dev/null
++++ b/src/piflex/tinyflex.h
+@@ -0,0 +1,1391 @@
++/*
++ * tinyflex: A minimal, dependency-free, single-header library, FLEX encoder.
++ * Written by Davidson Francis (aka Theldus) - 2025.
++ *
++ * This is free and unencumbered software released into the public domain.
++ */
++
++#ifndef TINYFLEX_H
++#define TINYFLEX_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <stdint.h>
++#include <string.h>
++
++/*
++ * All section notes makes reference to the standard:
++ * 'FLEX-TD RADIO PAGING SYSTEM - ARIB STANDARD - RCR STD-43A'
++ *
++ * Link:
++ *   http://www.arib.or.jp/english/html/overview/doc/1-STD-43_A-E1.pdf
++ */
++
++/* BCH generator polynomial: x^10 + x^9 + x^8 + x^6 + x^5 + x^3 + 1. */
++#define BCH_POLY     0x769
++#define MESSAGE_BITS 21
++#define CODE_BITS    32  /* 21 message + 10 ecc + 1 parity. */
++
++#define BAUDRATE 1600
++#define IW1 0         /* Idle word 1. */
++#define IW2 0x1FFFFFU  /* Idle word 2. */
++
++/* Amount of times to repeat the Emergency Re-Synchronization. */ 
++#define ERS_AMOUNT 35
++
++/* Amounts. */
++#define BLOCKS_PER_FRAME 11
++#define WORDS_PER_BLOCK  8   /* At 1600 bps. */
++#define WORDS_PER_FRAME  (BLOCKS_PER_FRAME*WORDS_PER_BLOCK)
++
++/* Number of words that can be used to store an alphanumeric encoded
++ * message: Total words in frame - 4 (biw1 + shortaddress + alphanum vector)
++ *
++ * Since alpha num vector might be one or two words (short vs long addresses),
++ * its better to play safe and reduce 1 word for both types.
++ */
++#define MAX_WORDS_ALPHA (WORDS_PER_FRAME - 4)
++
++/* Since the first word in the alphanumeric message is flags and the second
++ * word also contains 7 bits of flags, we should decrease in 4 the total number
++ * of characters we can handle.
++ */
++#define MAX_CHARS_ALPHA (MAX_WORDS_ALPHA * 3) - 4
++
++/* Max number of words of numeric type we can send. */
++#define MAX_WORDS_NUMERIC 8
++
++/*
++ * Biggest numeric message: (total_amount_bits - 2 kbits)/bit_per_num
++ */
++#define MAX_CHARS_NUMERIC (((MAX_WORDS_NUMERIC*MESSAGE_BITS)-2)>>2)
++
++/* Section 3.2: Synchronization signal. */
++static const uint8_t flex_bit_sync_1[] = {0xAA,0xAA,0xAA,0xAA};
++static const uint8_t flex_bs[]         = {0xAA,0xAA};
++static const uint8_t flex_bs_inv[]     = {0x55,0x55};
++static const uint8_t flex_a1[]         = {0x78,0xF3,0x59,0x39};
++static const uint8_t flex_a1_inv[]     = {0x87,0x0C,0xA6,0xC6};
++static const uint8_t flex_ar[]         = {0xCB,0x20,0x59,0x39};
++static const uint8_t flex_ar_inv[]     = {0x34,0xDF,0xA6,0xC6};
++static const uint8_t flex_b[]          = {0x55,0x55};
++static const uint8_t flex_cblock[]     = {0xAE,0xD8,0x45,0x12,0x7B};
++
++/* Size of the synchronization overhead of one frame (S1 + FIW + S2). */
++#define FLEX_SYNC_SIZE \
++  (sizeof(flex_bit_sync_1) + sizeof(flex_a1) + sizeof(flex_b) + \
++  	sizeof(flex_a1_inv) + 4 + sizeof(flex_cblock))
++
++/* Number of frames in one FLEX cycle. */
++#define FRAMES_PER_CYCLE 128
++
++/* Number of warm-up frames sent immediately before the data frame, so the pager
++ * syncs (and confirms home via the NID / SSID) before the message arrives.
++ * Matches the commercial transmitter: ~10 NID frames, ~5 SSID fill frames. */
++#define NID_WARMUP_FRAMES 10
++#define SSID_WARMUP_FRAMES 5
++
++/* Capcode the SSID warm-up frames are addressed to: the commercial transmitter
++ * sends SEC:ALN fill traffic to 911349 before the data frame. */
++#define SSID_WARMUP_PEER 911349
++
++/* Required size to store a FLEX message: ERS + a full 128-frame cycle. */
++#define FLEX_BUFFER_SIZE  \
++  /* ERS. */              \
++  (ERS_AMOUNT * (         \
++  	sizeof(flex_bs) + sizeof(flex_ar) + sizeof(flex_bs_inv) + \
++  	sizeof(flex_ar_inv))  \
++  ) +            \
++  /* A full cycle (sync + frame data per frame). */ \
++  FRAMES_PER_CYCLE * (FLEX_SYNC_SIZE + WORDS_PER_FRAME * 4)
++
++/* Return error code. */
++#define TF_INVALID_MESSAGE    1
++#define TF_INVALID_CAPCODE    2
++#define TF_INVALID_FLEXBUFFER 3
++
++/* Message configuration structure for extended API */
++struct tf_message_config {
++	uint8_t mail_drop;  /* 0 or 1 - Mail Drop Flag */
++	uint8_t roaming;    /* 0 or 1 - Roaming flag (FIW n bit): 1 = roaming allowed */
++	uint8_t frame;      /* 0-127 = explicit base frame, 255 = auto-derive from capcode */
++	uint8_t ers;        /* 0 or 1 - send the Emergency Re-Synchronization preamble */
++	uint32_t network_addr;  /* 0 = none; else Network Address (NID) capcode (2025472-2029567) */
++	uint8_t nid_mult;       /* NID Multiplier 0-7 */
++	uint8_t nid_svc;        /* NID Service Area 0-31 */
++	uint8_t nid_tmf;        /* NID Traffic Management Flag 0-15 */
++	uint8_t ssid_enable;    /* 0 or 1 - send the SSID block information words */
++	uint16_t ssid_country;  /* SSID Country Code 0-1023 */
++	uint16_t ssid_lid;      /* SSID Local ID 0-511 */
++	uint8_t ssid_zone;      /* SSID Coverage Zone 0-31 */
++};
++
++/* Message type enumeration */
++typedef enum {
++	TF_MESSAGE_TYPE_ALPHA,
++	TF_MESSAGE_TYPE_NUMERIC
++} tf_message_type_t;
++
++/* Function pointer type for message creation functions */
++typedef void (*tf_msg_create_fn_t)(uint32_t *frame_words, const char *msg,
++	uint32_t msg_start, uint32_t *fwc_p, int is_long, const void *config);
++
++/* Function pointer type for message validation functions */
++typedef int (*tf_msg_validate_fn_t)(const char *msg);
++
++/* Message type configuration */
++struct tf_message_type_config {
++	tf_msg_validate_fn_t validator;
++	tf_msg_create_fn_t creator;
++	size_t max_chars;
++};
++
++/**
++ * @brief Calculates the bit parity of a given 32-bit word provided in @p x.
++ * @param x Word to be calculated the bit-parity.
++ * @return  Returns 0 if the word have an odd parity, 1 if even.
++ *
++ * @note From 'Bit Twiddling Hacks', released into public domain.
++ */
++static uint8_t word_parity(uint32_t x) {
++	x ^= x >> 16;
++	x ^= x >> 8;
++	x ^= x >> 4;
++	x &= 0xf;
++	return (0x6996 >> x) & 1;
++}
++
++/**
++ * @brief Reverse bits in a 32-bit word.
++ * @param v Word to have the bits swapped.
++ * @return Returns a new word with all bits swapped:
++ *         e.g., 1000 0000 0000 0000 0000 0000 1000 1011
++ *   becomes:
++ *               1101 0001 0000 0000 0000 0000 0000 0001
++ *
++ * @note From 'Bit Twiddling Hacks', released into public domain.
++ */
++static uint32_t rev32(uint32_t v) {
++	/* Swap odd and even bits. */
++	v = ((v >> 1) & 0x55555555) | ((v & 0x55555555) << 1);
++	/* Swap consecutive pairs. */
++	v = ((v >> 2) & 0x33333333) | ((v & 0x33333333) << 2);
++	/* Swap nibbles. */
++	v = ((v >> 4) & 0x0F0F0F0F) | ((v & 0x0F0F0F0F) << 4);
++	/* Swap bytes. */
++	v = ((v >> 8) & 0x00FF00FF) | ((v & 0x00FF00FF) << 8);
++	/* Swap 2-byte long pairs. */
++	v = (v >> 16) | (v << 16);
++	return v;
++}
++
++/**
++ * @brief Encodes a FLEX word: BCH(31,21) + even parity bit.
++ * @param  dw  21-bit data to be encoded (in upper 21 bits of dw).
++ * @return Returns a 32-bit codeword: [21 data bits][10 BCH][1 parity]
++ *
++ * @note BCH Generator Polynomial is described on Section 3.5.2.
++ */
++static uint32_t encode_word(uint32_t dw)
++{
++	uint32_t data, dividend, ecc, code31, parity;
++	int i;
++
++	/* Mask and extract top 21 bits */
++	data = dw >> 11;
++
++	/* Form dividend by shifting left 10 bits (space for parity bits). */
++	dividend = data << 10;
++
++	/* CRC-like division. */
++	for (i = 30; i >= 10; i--) {
++		if ((dividend >> i) & 1) {
++			dividend ^= BCH_POLY << (i - 10);
++		}
++	}
++
++	/* The 10-bit remainder is our BCH ECC. */
++	ecc = dividend & 0x3FF;
++	/* Assemble final 31-bit word: data (21 bits) + ecc (10 bits). */
++	code31 = (data << 10) | ecc;
++	/* Compute even parity bit over the 31 bits. */
++	parity = word_parity(code31);
++
++	/* Return full 32-bit codeword. */
++	return (code31 << 1) | parity;
++}
++
++/**
++ * @brief Calculates the FLEX checksum of a given data word.
++ * @param dw Data word.
++ * @return Returns the checksum.
++
++ * @note Basic Word Structure, section 3.5.1.
++ */
++static uint32_t flex_checksum(uint32_t dw)
++{
++	uint32_t a,b,c,d,e;
++	uint32_t csum;
++	a = (dw >> 4)  & 0xF;
++	b = (dw >> 8)  & 0xF;
++	c = (dw >> 12) & 0xF;
++	d = (dw >> 16) & 0xF;
++	e = (dw >> 20) & 1;
++	csum = (~(a+b+c+d+e)) & 0xF;
++	return dw | csum;
++}
++
++/**
++ * @brief Creates a FLEX Frame Information Word.
++ *
++ * @param cycle Cycle number (0-14).
++ * @param frame Frame number (0-127).
++ * @param n     Roaming network (1: roaming allowed / 0: not allowed)
++ * @param r     Multiple transmission information, if any.
++ * @param t     Low traffic flags.
++ *
++ * @return Returns a FIW properly encoded.
++ *
++ * @note Frame Information Word on section 3.6.
++ */
++static uint32_t
++create_fiw(uint32_t cycle, uint32_t frame, uint32_t n, uint32_t r, uint32_t t)
++{
++	uint32_t dw;
++	dw  = (cycle & 0xF)  << 4;
++	dw |= (frame & 0x7F) << 8;
++	dw |= (n & 1)        << 15;
++	dw |= (r & 1)        << 16;
++	dw |= (t & 0xF)      << 17;
++
++	dw = flex_checksum(dw);
++	return encode_word(rev32(dw));
++}
++
++/**
++ * @brief Creates a FLEX Block Information Word 1.
++ *
++ * @param prio    Number of word representing priority addresses (0-15).
++ * @param e_biw   End of BIW, more specifically, specifies when the Address
++ *                Field starts (0-3, 2 bits).
++ * @param s_vfield Specifies the offset of where the Vector Field starts (1-63)
++ * @param carry   Two-bit flag that specifies if the info would be transmitted
++ *                in subsequent frames: 0 no carry, 1-3 Carry on 1-3 Frames.
++ * @param collapse Ranging from 0-7, specify when the pager should decode the
++ *                 frames: 0 all frames, 1-7: 2^n cycle: 2^1 = Decodes every 2nd
++ *                 frame, 2^2 = every 4th frame...
++ *
++ * @return Returns a filled BIW properly encoded.
++ *                                      
++ * @note Block Information Word on section 3.7.1.
++ */
++static uint32_t
++create_biw1(uint32_t prio, uint32_t e_biw, uint32_t s_vfield, uint32_t carry,
++	uint32_t collapse)
++{
++	uint32_t dw;
++	dw  = (prio     & 0xF)  << 4;
++	dw |= (e_biw    & 0x3)  << 8;
++	dw |= (s_vfield & 0x3F) << 10;
++	dw |= (carry    & 0x3)  << 16;
++	dw |= (collapse  & 0x7)  << 18;
++
++	dw = flex_checksum(dw);
++	return encode_word(rev32(dw));
++}
++
++/**
++ * @brief Creates a FLEX Block Information Word for the SSID (Simulcast System ID).
++ *
++ * The SSID is carried by two block information words placed after BIW1:
++ *   - f = 000: s = Local ID (9 bits) + Coverage Zone (5 bits).
++ *   - f = 111: s = Country Code (10 bits) + Traffic Management Flag (4 bits).
++ * Unlike BIW1 (whose word has its own fixed layout), a secondary BIW identifies
++ * its type with a 3-bit f field in bits 4-6 and carries the 14-bit s field in
++ * bits 7-20, with the 4-bit checksum in bits 0-3 (ARIB STD-43A section 3.7.2;
++ * see also demod_flex_next.c BIW2/3/4 parsing). The s field is packed LSB-first
++ * in the natural bit order: SSID1 s = Local ID | (Coverage Zone << 9), SSID2
++ * s = TMF | (Country Code << 4).
++ *
++ * @param f Word format type (0 = LID/zone, 7 = country/TMF).
++ * @param s Information bits (14 bits).
++ * @return The encoded BIW word.
++ */
++static uint32_t create_biw_ssid(uint32_t f, uint32_t s)
++{
++	uint32_t dw = 0;
++	dw |= (s & 0x3FFF) << 7;   /* s (14 bits) at bits 7-20 */
++	dw |= (f & 0x7)    << 4;   /* f (3 bits) at bits 4-6 */
++	dw = flex_checksum(dw);
++	return encode_word(rev32(dw));
++}
++
++/**
++ * @brief Creates a FLEX Alphanumeric Vector Word.
++ *
++ * @param msg_start Beginning of the message (relative to the block) (3-87)
++ * @param msg_words Amount of words the message contains (2-85).
++ *
++ * @return Returns a filled Alphanum Vector Word properly encoded.
++ *
++ * @note Alphanum Vector Word on section 3.9.4.
++ */
++static uint32_t
++create_alphanum_vector_word(uint32_t msg_start, uint32_t msg_words)
++{
++	uint32_t dw;
++	dw  = (0x5 << 4);              /* 5 == Alpha Message Vector. */
++	dw |= (msg_start & 0x7F) << 7;
++	dw |= (msg_words & 0x7F) << 14;
++
++	dw = flex_checksum(dw);
++	return encode_word(rev32(dw));
++}
++
++/**
++ * @brief Creates a FLEX Secure Alphanumeric Vector Word (V=000).
++ *
++ * Same layout as the alphanumeric vector but with vector type 000, which the
++ * pager reads as a secure (encrypted/proprietary) alphanumeric message
++ * (SEC:ALN when the message header's t1t0 sub-type is 00). Used for the SSID
++ * warm-up fill frames that mirror the commercial transmitter.
++ *
++ * @param msg_start Beginning of the message (relative to the block).
++ * @param msg_words Amount of words the message contains.
++ * @return The encoded vector word.
++ */
++static uint32_t
++create_secure_alphanum_vector_word(uint32_t msg_start, uint32_t msg_words)
++{
++	uint32_t dw;
++	dw  = (0x0 << 4);              /* 0 == Secure Vector (V=000). */
++	dw |= (msg_start & 0x7F) << 7;
++	dw |= (msg_words & 0x7F) << 14;
++
++	dw = flex_checksum(dw);
++	return encode_word(rev32(dw));
++}
++
++/**
++ * @brief Creates a FLEX Numeric Vector Word (0-9_-[]\sU)
++ *
++ * @param msg_start Beginning of the message (relative to the block) (3-87)
++ * @param msg_words Amount of words the message contains (1-8).
++ * @param kbit      4 LSBs of checksum message (Refer to section 3.10).
++ *
++ * @return Returns a filled Alphanum Vector Word properly encoded.
++ *
++ * @note Numeric Vector Word on section 3.9.1.
++ */
++static uint32_t
++create_numeric_vector_word(uint32_t msg_start, uint32_t msg_words, uint32_t kbit)
++{
++	uint32_t dw;
++	dw  = (0x3 << 4);              /* 3 == Standard Numeric Vector. */
++	dw |= (msg_start & 0x7F) << 7;
++	dw |= (msg_words & 0x7)  << 14;
++	dw |= (kbit & 0xF) << 17;
++
++	dw = flex_checksum(dw);
++	return encode_word(rev32(dw));
++}
++
++/**
++ * @brief Creates a FLEX Tone-only/Short-message Vector Word.
++ *
++ * @return Returns a short message of type 01.
++ *
++ * @note Tone-only/Short-message Vector Word on section 3.9.2.
++ */
++static uint32_t create_tone_only_vector_word(void)
++{
++	uint32_t dw = 0;
++	dw |= (0x2 << 4);  /* Vector type v2v1v0 = 010 */
++	dw |= (0x1 << 7);  /* Message type t1t0  = 00 */
++
++	dw = flex_checksum(dw);
++	return encode_word(rev32(dw));
++}
++
++/**
++ * @brief Creates the Short Message Vector that carries the NID (Network ID)
++ *        fields when the associated address is a Network Address.
++ *
++ * Vector type v2v1v0 = 010 (Short Message), message type t1t0 = 00. The 12-bit
++ * data field is F3F2F1F0 M2M1M0 A4A3A2A1A0 (FLEX section 3.9.2): the 4-bit F
++ * field (Traffic Management Flag), the 3-bit Multiplier, and the 5-bit Service
++ * Area.
++ *
++ * @param mult NID Multiplier (0-7).
++ * @param svc  NID Service Area (0-31).
++ * @param tmf  NID Traffic Management Flag (0-15).
++ * @return The encoded vector word.
++ */
++static uint32_t create_nid_vector(uint32_t mult, uint32_t svc, uint32_t tmf)
++{
++	uint32_t dw = 0;
++	dw |= (0x2 << 4);            /* V = 010 (Short Message Vector) */
++	dw |= (0x0 << 7);            /* t = 00 */
++	dw |= (svc & 0x1F) << 9;     /* Service Area (5 bits) */
++	dw |= (mult & 0x7) << 14;    /* Multiplier (3 bits) */
++	dw |= (tmf & 0xF) << 17;     /* F (Traffic Management Flag, 4 bits) */
++
++	dw = flex_checksum(dw);
++	return encode_word(rev32(dw));
++}
++
++/**
++ * @brief Validates a given cap code if its a valid short address.
++ * @param cap_code Code to be validated.
++ * @return Returns 1 if valid, 0 otherwise.
++ */
++static int is_shortaddr_valid(uint64_t cap_code)
++{
++	/*
++	 * Single 21-bit code words. The bulk range is 1..1933312 (on-air
++	 * 32769..1966080). The special single-word ranges below are also accepted so
++	 * messages can target Information Service / Network / Temporary / Operator
++	 * addresses, which a pager may be programmed with (e.g. an info-service
++	 * capcode). All are encoded the same way: capcode + 32768.
++	 */
++	return (cap_code >= 1 && cap_code <= 1933312) ||
++	       (cap_code >= 2009088 && cap_code <= 2029599);
++}
++
++/**
++ * @brief Creates a short address based on a given 7-digit cap code.
++ *
++ * @param cap_code 7-digit cap code to be encoded.
++ *
++ * @return Returns a short address, ranging from 1 to 1933312 (inclusive).
++ *
++ * @note Refer to 'Appendix A: CAPCODE'.
++ */
++static uint32_t create_short_address(uint32_t cap_code)
++{
++	uint32_t dw;
++	dw = (cap_code + 32768) & 0x1FFFFF;
++	dw = encode_word(rev32(dw));
++	return dw;
++}
++
++/**
++ * @brief Validates a given cap code if its a valid long address.
++ * @param cap_code Code to be validated.
++ * @return Returns 1 if valid, 0 otherwise.
++ */
++static int is_longaddr_valid(uint64_t cap_code) {
++	return (cap_code >= 2101249ULL && cap_code <= 4297068542ULL);
++}
++
++/**
++ * @brief Validates whether if a given cap code is valid or not.
++ *
++ * @param cap_code Capcode to be checked.
++ * @param is_long  Pointer to indicate whether the capcode is
++ *                 long or short.
++ * @return Returns 1 if valid, 0 otherwise.
++ */
++static int is_capcode_valid(uint64_t cap_code, int *is_long) {
++	*is_long = 0;
++	if (is_shortaddr_valid(cap_code))
++		return 1;
++	else if (is_longaddr_valid(cap_code)) {
++		*is_long = 1;
++		return 1;
++	}
++	return 0;
++}
++
++/**
++ * @brief Creates a long address based on a 9-10 digit cap code.
++ *
++ * @param cap_code 9-10 digit cap code to be encoded.
++ * @param words    Pointer to the returned converted words.
++ *
++ * @return Returns 0 if success, -1 otherwise.
++ *
++ * @note Refer to 'Reference Document A: 5.15.5 CAPCODE to Binary Conversion'.
++ */
++static int create_long_address(uint64_t cap_code, uint32_t words[2])
++{
++	uint64_t result;
++	uint32_t w1, w2;
++
++	/* Set 1-2. */
++	if (cap_code >= 2101249ULL && cap_code <= 1075843072ULL) {
++		result = cap_code - 2068481ULL;
++		w1 = (result % 32768) + 1;
++		w2 = 2097151 - (result / 32768);
++	}
++
++	/* Sets 1-3 and 1-4. */
++	else if (cap_code >= 1075843073ULL && cap_code <= 3223326720ULL) {
++		result = cap_code - 2068481ULL;
++		w1 = (result % 32768) + 1; /* Same as 1-2. */
++		w2 = (result / 32768) + 1933312;
++	}
++
++	/* Set 2-3. */
++	else if (cap_code >= 3223326721ULL && cap_code <= 4297068542ULL) {
++		result = cap_code - 2068479ULL;
++		w1 = (result % 32768) + 2064383;
++		w2 = (result / 32768) + 1867776;
++	}
++	else
++		return -1;
++
++	words[0] = encode_word(rev32(w1));
++	words[1] = encode_word(rev32(w2));
++	return 0;
++}
++
++/**
++ * @brief Do the block interleaving (Section 3.3) column wise, i.e.,
++ *   row0  = word0bit0 word1bit0 ... word7bit0
++ *   ...
++ *   row31 = word0bit7 word1bit7 ... word7bit7
++ *
++ * The amount of data remains the same, but the each bit is transmitted
++ * column-wise, i.e., a sequence of bits belongs to the next word,
++ * instead of the same word. The reasoning for this is quite clever:
++ * during burst errors (such as interference), we only corrupt a single
++ * bit for each word, instead of possibly the entire word.
++ *
++ * Since our BCH can fix up to 2 wrong bits (per word), we can
++ * gracefully recover from such bursts. I must admit, despite its
++ * complexity (compared to POCSAG) FLEX is pretty awesome.
++ *
++ * @param block_num   Block number to interleave.
++ * @param frame_words Pointer to our word list/all blocks.
++ */
++static void interleave_block(uint32_t block_num, uint32_t *frame_words)
++{
++	uint32_t src_block[8];
++	uint8_t  dst_block[32];
++	uint32_t i;
++
++	memcpy(src_block, frame_words + block_num * 8, sizeof src_block);
++	for (i = 0; i < 32; i++) {
++		/* Since the words are already reversed, we grab the bits
++		 * in the reversed other as well. */
++		dst_block[i] =
++			((src_block[0] >> (31 - i)) & 1) << 7 |
++			((src_block[1] >> (31 - i)) & 1) << 6 |
++			((src_block[2] >> (31 - i)) & 1) << 5 |
++			((src_block[3] >> (31 - i)) & 1) << 4 |
++			((src_block[4] >> (31 - i)) & 1) << 3 |
++			((src_block[5] >> (31 - i)) & 1) << 2 |
++			((src_block[6] >> (31 - i)) & 1) << 1 |
++			((src_block[7] >> (31 - i)) & 1) << 0;
++	}
++	memcpy(frame_words + block_num * 8, dst_block, sizeof dst_block);
++}
++
++/**
++ * @brief Encodes a given ASCII message into the a proper alphanumeric FLEX
++ * message.
++ *
++ * @param frame_words [in/out] Words list for a given frame.
++ * @param msg         [in]     ASCII message to be encoded.
++ * @param msg_start            Block number in which the message starts inside
++ *                             the frame.
++ * @param fwc_p       [in/out] Frame word counter: keeps track of how many words
++ *                             have been written until now.
++ *
++ * @note Message encoding described at: Reference Document A, Sec 3.8.8.3
++ */
++static void
++create_alphanumeric_msg(uint32_t *frame_words, const char *msg,
++	uint32_t msg_start, uint32_t *fwc_p, int is_long,
++	const void *config)
++{
++	uint32_t msg_word[MAX_WORDS_ALPHA] = {0};
++	uint32_t word_idx;
++	size_t max_len;
++	size_t     len;
++	uint32_t s_bit;
++	uint32_t k_bit;
++	int      shift;
++	uint32_t     i;
++	uint32_t   fwc;
++
++	len      = strlen(msg);
++	max_len  = (len > MAX_CHARS_ALPHA) ? MAX_CHARS_ALPHA : len;
++	i        = 0;
++	shift    = 7;
++	word_idx = 1;
++
++	/* Set bits f0f1 == 11 (per Sec 3.8.8.3), in order to indicate an initial
++	 * fragment. */ 
++	msg_word[0] = 0x1800;
++	
++	/* Set Mail Drop Flag if requested */
++	if (config) {
++		const struct tf_message_config *tf_config = (const struct tf_message_config *)config;
++		if (tf_config->mail_drop) {
++			msg_word[0] |= (1 << 20);
++		}
++	}
++
++	/* Process characters. */
++	while (i < max_len) {
++		msg_word[word_idx] |= ((uint32_t)msg[i++] & 0x7F) << shift;
++		shift += 7;
++
++		/* Move to next word when current is full (3 chars per word). */
++		if (shift == 21) {
++			if (++word_idx >= MAX_WORDS_ALPHA)
++				break;
++			shift = 0;
++		}
++	}
++
++	/* Do *not* let any unused 7-bit char in a word:
++	 * The standard mandates to put an ASCII char ETX $03 on any unused chars
++	 * inside a word.
++	 */
++	if (shift == 7) {
++		msg_word[word_idx] |= ((0x3 << 7) | (0x3 << 14));
++		word_idx++;
++	}
++	else if (shift == 14) {
++		msg_word[word_idx] |= (0x3 << 14);
++		word_idx++;
++	}
++
++	/* Calculates the S-bit: 7-bit signature field on second word (Sec 3.8.8.3)
++	 */
++	for (i = 1, s_bit = 0; i < word_idx; i++) {
++		s_bit += (msg_word[i] & 0x7F);
++		s_bit += (msg_word[i] >> 7)  & 0x7F;
++		s_bit += (msg_word[i] >> 14) & 0x7F;
++	}
++	s_bit = ~s_bit;
++	msg_word[1] |= s_bit & 0x7F;
++
++	/* Calculate the K-bit: checksum over all words according to the
++	 * specified bit positions on spec (Sec 3.8.8.3) */
++	for (i = 0, k_bit = 0; i < word_idx; i++) {
++		uint32_t g1 =  msg_word[i] & 0xFF;
++		uint32_t g2 = (msg_word[i] >> 8)  & 0xFF;
++		uint32_t g3 = (msg_word[i] >> 16) & 0x1F;
++		k_bit += (g1+g2+g3);
++	}
++	k_bit = ~k_bit;
++	msg_word[0] |= (k_bit & 0x3FF);
++
++	/* == Add our data into the destination frame words. == */
++	fwc = *fwc_p;
++
++	/*
++	 * The spec is *very* confusing here:
++	 * On 'Reference Document A', 3.8.7.4. Alphanumeric Vector, it says:
++	 *
++	 *   Note: Long address results in second vector word which becomes the
++	 *   first message word. Remaining message words in the message field is
++	 *   reduced by 1.
++	 *
++	 * Our current approach already put the first message right after the vector
++	 * word, so this is basically the same behavior used for short addresses.
++	 *
++	 * Our frame_words:
++	 * Short address:
++	 *    frame_words[0] = BIW
++	 *    frame_words[1] = short address
++	 *    frame_words[2] = alpha num vector
++	 *    frame_words[3] = beginning of the message
++	 *
++	 * Long address:
++	 *    frame_words[0] = BIW
++	 *    frame_words[1] = long address first half
++	 *    frame_words[2] = long address second half
++	 *    frame_words[3] = alpha num vector
++	 *    frame_words[4] = beginning of the message[0] / alpha num vector??
++	 *    frame_words[5] = true beginning??
++	 *
++	 * When it says that my vector is 2 words and the second word is also the
++	 * first message, implicitly it is saying that on my msg_start I should
++	 * skip that idx too? i.e., start at 5 instead of 4... anyway, this works
++	 * on my Motorola Advisor Elite.
++	 */
++	frame_words[fwc++] = create_alphanum_vector_word(msg_start + is_long,
++		word_idx);
++	for (i = 0; i < word_idx; i++)
++		frame_words[fwc++] = encode_word(rev32(msg_word[i]));
++
++	*fwc_p = fwc;
++}
++
++/* Writes a vector and a word into the specified buffer. */
++#define SAVE_VEC(flex,vec) \
++  do {\
++  	memcpy((flex), (vec), sizeof((vec))); \
++  	((flex)) += sizeof((vec)); \
++  } while (0)
++
++#define SAVE_WORD(flex,word) \
++  do {\
++    uint32_t w32 = (word); \
++    (flex)[0] = (w32 >> 24) & 0xFF; \
++    (flex)[1] = (w32 >> 16) & 0xFF; \
++    (flex)[2] = (w32 >>  8) & 0xFF; \
++    (flex)[3] =  w32        & 0xFF; \
++    (flex) += 4; \
++  } while (0)
++
++
++/**
++ * @brief Internal function to encode FLEX packets with common logic.
++ *
++ * @param msg         [in]  Message to be sent.
++ * @param cap_code          A short or long address pager cap code.
++ * @param flex_pckt   [out] An output buffer that will holds the entire encoded
++ *                          message. The user should provide a buffer of at least
++ *                          FLEX_BUFFER_SIZE bytes.
++ * @param flex_size         Output buffer size.
++ * @param error       [out] Error flag pointer that indicates whether the
++ *                          encoding was successful or not.
++ * @param msg_config  [in]  Message type configuration (validation, creation).
++ * @param user_config [in]  Optional user configuration for message flags.
++ *
++ * @return Returns the number of bytes successfully written into the output
++ *         or zero otherwise.
++ */
++/**
++ * @brief Compute the pager's base frame (0-127) from its capcode.
++ *
++ * FLEX embeds the frame number in bits 4-10 of the capcode (equivalently the
++ * on-air address word), so frame = (capcode >> 4) & 0x7F for both short and
++ * long addresses. The short address's +32768 offset does not change the frame
++ * (32768 >> 4 = 2048 is a multiple of 128).
++ */
++static uint32_t flex_frame(uint64_t cap_code, int is_long)
++{
++	(void)is_long;
++	return (uint32_t)((cap_code >> 4) & 0x7FULL);
++}
++
++static size_t
++tf_encode_flex_packet_internal(const char *msg, uint64_t cap_code,
++	uint8_t *flex_pckt, size_t flex_size, int *error,
++	const struct tf_message_type_config *msg_config,
++	const void *user_config)
++{
++	uint8_t  *flex_pkt_ptr;
++	uint32_t w[2] = {0};  /* Long address words.     */
++	int   is_long;  /* Is cap-code long?.      */
++	uint32_t    i;
++
++	if (!error)
++		return 0;
++
++	*error = 0;
++
++	if (msg && (*msg == '\0' || strlen(msg) > msg_config->max_chars)) {
++		*error = -TF_INVALID_MESSAGE;
++		return 0;
++	}
++	if (msg_config->validator && !msg_config->validator(msg)) {
++		*error = -TF_INVALID_MESSAGE;
++		return 0;
++	}
++	if (!is_capcode_valid(cap_code, &is_long)) {
++		*error = -TF_INVALID_CAPCODE;
++		return 0;
++	}
++	if (!flex_pckt || flex_size < FLEX_BUFFER_SIZE) {
++		*error = -TF_INVALID_FLEXBUFFER;
++		return 0;
++	}
++
++	flex_pkt_ptr = flex_pckt;
++
++	/* Send ERS (Emergency Re-Synchronization) only when requested. ERS resets
++	 * the pager's frame counter to 0, which suits the initial wake of a
++	 * collapsed pager but disturbs a pager that is already synced to its own
++	 * base frame. Default to off. */
++	if (user_config && ((const struct tf_message_config *)user_config)->ers) {
++		for (i = 0; i < ERS_AMOUNT; i++) {
++			SAVE_VEC(flex_pkt_ptr, flex_bs);
++			SAVE_VEC(flex_pkt_ptr, flex_ar);
++			SAVE_VEC(flex_pkt_ptr, flex_bs_inv);
++			SAVE_VEC(flex_pkt_ptr, flex_ar_inv);
++		}
++	}
++
++	/* Read the user configuration. */
++	uint32_t roam = 0;
++	uint32_t frame = flex_frame(cap_code, is_long);
++	uint32_t net_addr = 0, net_mult = 0, net_svc = 0, net_tmf = 0xF;
++	uint32_t ssid_enable = 0;
++	uint32_t ssid_country = 0, ssid_lid = 0, ssid_zone = 0;
++	if (user_config) {
++		const struct tf_message_config *tf_config =
++			(const struct tf_message_config *)user_config;
++		roam = tf_config->roaming;
++		if (tf_config->frame != 255)
++			frame = tf_config->frame;
++		net_addr = tf_config->network_addr;
++		net_mult = tf_config->nid_mult;
++		net_svc = tf_config->nid_svc;
++		net_tmf = tf_config->nid_tmf;
++		ssid_enable = tf_config->ssid_enable;
++		ssid_country = tf_config->ssid_country;
++		ssid_lid = tf_config->ssid_lid;
++		ssid_zone = tf_config->ssid_zone;
++	}
++
++	/* SSID Traffic Management Flag: the commercial transmitter broadcasts 0xF
++	 * (all traffic groups active). */
++	const uint32_t ssid_tmf = 0xF;
++
++	/* =================== FRAME CYCLE ===================
++	 * SSID (Simulcast) mode: every transmitted frame carries BIW 000 (SSID1:
++	 * Local ID + Coverage Zone); Frames 0-3 additionally carry BIW 111 (SSID2:
++	 * Country Code + Traffic Management Flag). The pager locks to its home
++	 * simulcast area from Frames 0-3, then receives the message on its own
++	 * frame (FLEX reserves Frames 0-3 for SSID; protocol mixing is only
++	 * allowed in Frames 4-127). NID mode: NID warm-up frames immediately
++	 * before the data frame. Plain non-roaming: just the data frame. */
++	{
++		uint32_t data_frame = frame;
++		uint32_t k;
++
++		/* Build the transmit sequence (frame numbers, in order). */
++		uint32_t frame_list[FRAMES_PER_CYCLE];
++		uint32_t total = 0;
++
++		if (net_addr) {
++			uint32_t warmup = NID_WARMUP_FRAMES;
++			uint32_t start = (data_frame + FRAMES_PER_CYCLE - warmup) % FRAMES_PER_CYCLE;
++			for (k = 0; k < warmup; k++)
++				frame_list[total++] = (start + k) % FRAMES_PER_CYCLE;
++			frame_list[total++] = data_frame;
++		} else if (ssid_enable) {
++			uint32_t warmup = SSID_WARMUP_FRAMES;
++			uint32_t start = (data_frame + FRAMES_PER_CYCLE - warmup) % FRAMES_PER_CYCLE;
++			for (k = 0; k < warmup; k++)
++				frame_list[total++] = (start + k) % FRAMES_PER_CYCLE;
++			frame_list[total++] = data_frame;
++		} else {
++			frame_list[total++] = data_frame;
++		}
++
++		for (k = 0; k < total; k++) {
++			uint32_t fn = frame_list[k];
++			uint32_t data_words[WORDS_PER_FRAME] = {0};
++			uint32_t dwc = 0;
++			int is_data = (fn == data_frame);
++
++			if (is_data) {
++				/* Data frame: SSID1 (BIW 000) + SSID2 (BIW 111) + message. */
++				uint32_t n_biw = ssid_enable ? 2 : 0;
++				data_words[dwc++] = create_biw1(0, n_biw, 2 + n_biw + is_long, 0, 0);
++				if (ssid_enable) {
++					data_words[dwc++] = create_biw_ssid(0, ssid_lid | (ssid_zone << 9));
++					data_words[dwc++] = create_biw_ssid(7, ssid_tmf | (ssid_country << 4));
++				}
++				if (is_long) {
++					create_long_address(cap_code, w);
++					data_words[dwc++] = w[0];
++					data_words[dwc++] = w[1];
++				} else {
++					data_words[dwc++] = create_short_address(cap_code);
++				}
++				msg_config->creator(data_words, msg, 3 + n_biw + is_long, &dwc, is_long, user_config);
++			} else if (net_addr) {
++				/* NID warm-up frame. */
++				data_words[dwc++] = create_biw1(0, 0, 2, 0, 0);
++				data_words[dwc++] = encode_word(rev32((net_addr + 32768) & 0x1FFFFF));
++				data_words[dwc++] = create_nid_vector(net_mult, net_svc, net_tmf);
++			} else {
++				/* SSID warm-up frame: SSID1 (BIW 000) + SEC:ALN fill to the
++				 * peer capcode, mirroring the commercial transmitter. SSID2 is
++				 * only carried on the data frame. */
++				data_words[dwc++] = create_biw1(0, 1, 3, 0, 0);
++				data_words[dwc++] = create_biw_ssid(0, ssid_lid | (ssid_zone << 9));
++				data_words[dwc++] = create_short_address(SSID_WARMUP_PEER);
++				data_words[dwc++] = create_secure_alphanum_vector_word(4, 1);
++				data_words[dwc++] = encode_word(rev32(0xC00));  /* SEC:ALN mid-fragment (F=01, cont=1) */
++			}
++
++			/* Idle fill. */
++			for (; dwc < WORDS_PER_FRAME; dwc++)
++				data_words[dwc] = (dwc % 2 == 0) ? 0xFFFFFFFF : 0;
++
++			/* Block interleaving. */
++			for (i = 0; i < BLOCKS_PER_FRAME; i++)
++				interleave_block(i, data_words);
++
++			/* S1 + FIW + S2 + frame data. */
++			SAVE_VEC(flex_pkt_ptr, flex_bit_sync_1);
++			SAVE_VEC(flex_pkt_ptr, flex_a1);
++			SAVE_VEC(flex_pkt_ptr, flex_b);
++			SAVE_VEC(flex_pkt_ptr, flex_a1_inv);
++			SAVE_WORD(flex_pkt_ptr, create_fiw(0, fn, roam, 0, 0));
++			SAVE_VEC(flex_pkt_ptr, flex_cblock);
++			SAVE_VEC(flex_pkt_ptr, data_words);
++		}
++	}
++
++	return ((size_t)(flex_pkt_ptr - flex_pckt));
++}
++
++/**
++ * @brief Encodes an alphanumeric message given by @p msg, targeting
++ * the given @p cap_code, with extended configuration options.
++ *
++ * @param msg       [in]  ASCII Message to be sent.
++ * @param cap_code        A short or long address pager cap code.
++ * @param flex_pckt [out] An output buffer that will holds the entire encoded
++ *                        message. The user should provide a buffer of at least
++ *                        FLEX_BUFFER_SIZE bytes.
++ * @param flex_size       Output buffer size.
++ * @param error     [out] Error flag pointer that indicates whether the
++ *                        encoding was successful or not.
++ * @param config    [in]  Optional configuration for message flags. Pass NULL
++ *                        for defaults.
++ *
++ * @return Returns the number of bytes successfully written into the output
++ *         or zero otherwise.
++ */
++size_t
++tf_encode_flex_message_ex(const char *msg, uint64_t cap_code,
++	uint8_t *flex_pckt, size_t flex_size, int *error,
++	const struct tf_message_config *config)
++{
++	static const struct tf_message_type_config alpha_config = {
++		.validator = NULL,  /* No special validation for alpha messages */
++		.creator = create_alphanumeric_msg,
++		.max_chars = MAX_CHARS_ALPHA
++	};
++
++	if (!msg) {
++		*error = -TF_INVALID_MESSAGE;
++		return 0;
++	}
++
++	return tf_encode_flex_packet_internal(msg, cap_code, flex_pckt, flex_size,
++		error, &alpha_config, config);
++}
++
++/**
++ * @brief Encodes an alphanumeric message given by @p msg, targeting
++ * the given @p cap_code.
++ *
++ * @param msg       [in]  ASCII Message to be sent.
++ * @param cap_code        A short or long address pager cap code.
++ * @param flex_pckt [out] An output buffer that will holds the entire encoded
++ *                        message. The user should provide a buffer of at least
++ *                        FLEX_BUFFER_SIZE bytes.
++ * @param flex_size       Output buffer size.
++ * @param error     [out] Error flag pointer that indicates whether the
++ *                        encoding was successful or not.
++ *
++ * @return Returns the number of bytes successfully written into the output
++ *         or zero otherwise.
++ */
++size_t
++tf_encode_flex_message(const char *msg, uint64_t cap_code,
++	uint8_t *flex_pckt, size_t flex_size, int *error)
++{
++	return tf_encode_flex_message_ex(msg, cap_code, flex_pckt, flex_size,
++		error, NULL);
++}
++
++/**
++ * @brief Returns the equivalent FLEX numeric value for a given
++ * valid ASCII digit.
++ *
++ * @param ch ASII digit to be cnverted.
++ *
++ * @return The FLEX equivalent nuemric value.
++ *
++ * @note See section 3.10.2, table 3.10.2.1: Numeric character table.
++ */
++static uint8_t get_numeric_value(uint8_t ch)
++{
++	if (ch >= '0' && ch <= '9')
++		return ch - '0';
++
++	switch (ch) {
++		case 'U': return 0xB;
++		case 'u': return 0xB;
++		case ' ': return 0xC;
++		case '-': return 0xD;
++		case '_': return 0xD;
++		case ']': return 0xE;
++		case '[': return 0xF;
++		default:  return 0;
++	}
++}
++
++/* Maximum number of short addresses (each with a 7-digit numeric message) that
++ * fit in one frame: 1 (BIW1) + N addresses + N vectors + 2N message words <= 88. */
++#define MAX_SCAN_CAPS 21
++
++/* Encode a capcode as a 7-digit numeric message (two FLEX words), mirroring the
++ * packing used by create_numeric_msg(); the pager displays these digits. */
++static void encode_numeric_cap(uint32_t value, uint32_t msg_words[2], uint32_t *kbit)
++{
++	char digits[8];
++	uint32_t words[8] = {0};
++	uint32_t v = value;
++	int bit_shift = 2;   /* bits 0-1 of word 0 hold k5k4. */
++	int word_idx = 0;
++	int i = 0;
++	int last_shift = 0;
++	uint8_t last_ch = 0;
++	int d;
++
++	for (d = 6; d >= 0; d--) {
++		digits[d] = (char)('0' + (v % 10));
++		v /= 10;
++	}
++	digits[7] = '\0';
++
++	while (digits[i] != '\0' && word_idx < 8) {
++		if (bit_shift < 21) {
++			if (last_shift) {
++				uint8_t ch = get_numeric_value(last_ch) >> (4 - last_shift);
++				words[word_idx] |= ((uint32_t)ch << bit_shift);
++				bit_shift += last_shift;
++				last_shift = 0;
++				continue;
++			}
++			uint8_t ch = get_numeric_value((uint8_t)digits[i++]);
++			words[word_idx] |= ((uint32_t)ch << bit_shift) & 0x1FFFFF;
++			bit_shift += 4;
++			continue;
++		}
++		last_ch = (uint8_t)digits[i - 1];
++		last_shift = bit_shift - 21;
++		bit_shift = 0;
++		word_idx += 1;
++	}
++
++	for (; bit_shift < 18; bit_shift += 4)
++		words[word_idx] |= ((uint32_t)0xC << bit_shift);
++
++	{
++		uint32_t k = 0;
++		for (int j = 0; j <= word_idx; j++)
++			k += (words[j] & 0xFF) + ((words[j] >> 8) & 0xFF) + ((words[j] >> 16) & 0x1F);
++		k &= 0xFF;
++		k = (k & 0x3F) + (k >> 6);
++		k = ~k;
++		words[0] |= (k >> 4) & 0x3;
++		*kbit = k;
++	}
++
++	msg_words[0] = encode_word(rev32(words[0]));
++	msg_words[1] = encode_word(rev32(words[1]));
++}
++
++/* Encode one frame carrying `count` short-address capcodes, each paired with a
++ * 7-digit numeric message equal to the capcode, so a pager matching one of them
++ * displays its own capcode. Non-roaming, single frame: used to scan capcodes
++ * when only the frame number is known. Returns bytes written, or 0 on error. */
++size_t tf_encode_flex_scan_frame(uint32_t frame, const uint32_t *caps, size_t count, int ers,
++	uint8_t *flex_pckt, size_t flex_size)
++{
++	uint32_t data_words[WORDS_PER_FRAME] = {0};
++	uint32_t msg_words[MAX_SCAN_CAPS][2];
++	uint32_t kbit[MAX_SCAN_CAPS];
++	uint8_t *p;
++	uint32_t dwc = 0;
++	size_t i;
++	size_t needed = FLEX_SYNC_SIZE + WORDS_PER_FRAME * 4;
++
++	if (ers)
++		needed += ERS_AMOUNT * (sizeof(flex_bs) + sizeof(flex_ar) + sizeof(flex_bs_inv) + sizeof(flex_ar_inv));
++	if (count == 0 || count > MAX_SCAN_CAPS || frame > 127)
++		return 0;
++	if (!flex_pckt || flex_size < needed)
++		return 0;
++
++	/* BIW1: address field at word 1, vector field at word 1+count. */
++	data_words[dwc++] = create_biw1(0, 0, 1 + count, 0, 0);
++
++	/* Address field. */
++	for (i = 0; i < count; i++)
++		data_words[dwc++] = create_short_address(caps[i]);
++
++	/* Compute messages first, so we can write the vectors (with their msg_start)
++	 * before the message field. */
++	for (i = 0; i < count; i++)
++		encode_numeric_cap(caps[i], msg_words[i], &kbit[i]);
++
++	/* Vector field: one numeric vector per address; 2 words per message. */
++	for (i = 0; i < count; i++)
++		data_words[dwc++] = create_numeric_vector_word(1 + 2 * count + 2 * i, 1, kbit[i]);
++
++	/* Message field. */
++	for (i = 0; i < count; i++) {
++		data_words[dwc++] = msg_words[i][0];
++		data_words[dwc++] = msg_words[i][1];
++	}
++
++	/* Idle fill. */
++	for (; dwc < WORDS_PER_FRAME; dwc++)
++		data_words[dwc] = (dwc % 2 == 0) ? 0xFFFFFFFF : 0;
++
++	/* Block interleaving. */
++	for (i = 0; i < BLOCKS_PER_FRAME; i++)
++		interleave_block(i, data_words);
++
++	/* ERS preamble (optional). */
++	p = flex_pckt;
++	if (ers) {
++		for (i = 0; i < ERS_AMOUNT; i++) {
++			SAVE_VEC(p, flex_bs);
++			SAVE_VEC(p, flex_ar);
++			SAVE_VEC(p, flex_bs_inv);
++			SAVE_VEC(p, flex_ar_inv);
++		}
++	}
++
++	/* S1 + FIW (non-roaming) + S2 + frame data. */
++	SAVE_VEC(p, flex_bit_sync_1);
++	SAVE_VEC(p, flex_a1);
++	SAVE_VEC(p, flex_b);
++	SAVE_VEC(p, flex_a1_inv);
++	SAVE_WORD(p, create_fiw(0, frame, 0, 0, 0));
++	SAVE_VEC(p, flex_cblock);
++	SAVE_VEC(p, data_words);
++
++	return (size_t)(p - flex_pckt);
++}
++
++/**
++ * @brief Validates if a message contains only valid numeric characters.
++ *
++ * @param msg Message to validate.
++ * @return Returns 1 if valid, 0 otherwise.
++ */
++static int is_valid_numeric_message(const char *msg)
++{
++	const char *p = msg;
++
++	while (*p != '\0') {
++		char c = *p;
++		if (!(c >= '0' && c <= '9') && c != '-' && c != '_' && 
++		    c != '[' && c != ']' && c != ' ' && c != 'U' && c != 'u') {
++			return 0;
++		}
++		p++;
++	}
++	return 1;
++}
++
++/**
++ * @brief Encodes a given numeric message into the a proper alphanumeric FLEX
++ * message (0-9_-[]\s).
++ *
++ * @param frame_words [in/out] Words list for a given frame.
++ * @param msg         [in]     Numeric message to be encoded.
++ * @param msg_start            Block number in which the message starts inside
++ *                             the frame.
++ * @param fwc_p       [in/out] Frame word counter: keeps track of how many words
++ *                             have been written until now.
++ *
++ * @note Numeric encoding described at: Reference Document A, Sec 3.8.8.1
++ */
++static void
++create_numeric_msg(uint32_t *frame_words, const char *msg, uint32_t msg_start,
++	uint32_t *fwc_p, int is_long, const void *config)
++{
++	uint32_t msg_words[8] = {0};
++	uint8_t last_ch = 0; /* Last character.    */
++	int last_shift; /* Last shift.         */
++	uint32_t k_bit; /* K-bit/checksum.     */
++	int bit_shift;  /* Bit shift.          */
++	int word_idx;   /* Word index.         */
++	uint32_t fwc;   /* Frame word counter. */
++	uint8_t ch;     /* Current character.  */
++	int i;
++
++	((void)config);
++
++	last_shift = 0;
++	bit_shift  = 2;
++	word_idx   = 0;
++	i = 0;
++
++	while (msg[i] != 0 && word_idx < 8) {
++		if (bit_shift < 21) {
++			/* Previous overflowed char. */
++			if (last_shift) {
++				ch = get_numeric_value(last_ch) >> (4 - last_shift);
++				msg_words[word_idx] |= ((uint32_t)ch << bit_shift);
++				bit_shift += last_shift;
++				last_shift = 0;
++				continue;
++			}
++			/* Current char. */
++			ch = get_numeric_value(msg[i++]);
++			msg_words[word_idx] |= ((uint32_t)ch << bit_shift) & 0x1FFFFF;
++			bit_shift += 4;
++			continue;
++		}
++		/* Prepare for overflow. */
++		last_ch    = msg[i - 1];
++		last_shift = bit_shift - 21;
++		bit_shift  = 0;
++		word_idx  += 1;
++	}
++
++	/* Padding. */
++	for (; bit_shift < 18; bit_shift += 4)
++		msg_words[word_idx] |= ((uint32_t)0xC << bit_shift);
++
++	/* Calculate checksum. */
++	for (i = 0, k_bit = 0; i <= word_idx; i++) {
++		uint32_t g1 =  msg_words[i] & 0xFF;
++		uint32_t g2 = (msg_words[i] >>  8) & 0xFF;
++		uint32_t g3 = (msg_words[i] >> 16) & 0x1F;
++		k_bit += (g1+g2+g3);
++	}
++
++	k_bit &= 0xFF;
++	k_bit  = (k_bit & 0x3F) + (k_bit >> 6);
++	k_bit  = ~k_bit;
++	msg_words[0] |= (k_bit >> 4) & 0x3; /* k5k4 bits from checksum. */
++
++	/* == Add our data into the destination frame words. == */
++	fwc = *fwc_p;
++
++	frame_words[fwc++] = create_numeric_vector_word(msg_start + is_long,
++		word_idx, k_bit);
++
++	for (i = 0; i <= word_idx; i++)
++		frame_words[fwc++] = encode_word(rev32(msg_words[i]));
++
++	*fwc_p = fwc;
++}
++
++/**
++ * @brief Encodes a numeric message given by @p msg, targeting
++ * the given @p cap_code.
++ *
++ * @param msg       [in]  Numeric message to be sent (0-9-_[]\s)
++ * @param cap_code        A short or long address pager cap code.
++ * @param flex_pckt [out] An output buffer that will holds the entire encoded
++ *                        message. The user should provide a buffer of at least
++ *                        FLEX_BUFFER_SIZE bytes.
++ * @param flex_size       Output buffer size.
++ * @param error     [out] Error flag pointer that indicates whether the
++ *                        encoding was successful or not.
++ *
++ * @return Returns the number of bytes successfully written into the output
++ *         or zero otherwise.
++ */
++size_t
++tf_encode_flex_numeric_message_ex(const char *msg, uint64_t cap_code,
++	uint8_t *flex_pckt, size_t flex_size, int *error,
++	const struct tf_message_config *config)
++{
++	static const struct tf_message_type_config numeric_config = {
++		.validator = is_valid_numeric_message,
++		.creator   = create_numeric_msg,
++		.max_chars = MAX_CHARS_NUMERIC
++	};
++
++	if (!msg) {
++		*error = -TF_INVALID_MESSAGE;
++		return 0;
++	}
++
++	return tf_encode_flex_packet_internal(msg, cap_code, flex_pckt, flex_size,
++		error, &numeric_config, config);
++}
++
++size_t
++tf_encode_flex_numeric_message(const char *msg, uint64_t cap_code,
++	uint8_t *flex_pckt, size_t flex_size, int *error)
++{
++	return tf_encode_flex_numeric_message_ex(msg, cap_code, flex_pckt, flex_size,
++		error, NULL);
++}
++
++/**
++ * @brief Encodes a generic FLEX tone-only message.
++ *
++ * @param frame_words [in/out] Words list for a given frame.
++ * @param msg         [in]     Numeric message to be encoded.
++ * @param msg_start            Block number in which the message starts inside
++ *                             the frame.
++ * @param fwc_p       [in/out] Frame word counter: keeps track of how many words
++ *                             have been written until now.
++ *
++ * @note Tone-only/Short-msg encoding described at: Reference Document A,
++ * Sec 3.8.7.2.
++ */
++static void
++create_tone_only_msg(uint32_t *frame_words, const char *msg, uint32_t msg_start,
++	uint32_t *fwc_p, int is_long, const void *config)
++{
++	((void)frame_words);
++	((void)msg);
++	((void)msg_start);
++	((void)is_long);
++	((void)config);
++	frame_words[(*fwc_p)++] = create_tone_only_vector_word();
++}
++
++/**
++ * @brief Encodes a generic tone-only message for the given @p capcode.
++ *
++ * @param cap_code        A short or long address pager cap code.
++ * @param flex_pckt [out] An output buffer that will holds the entire encoded
++ *                        message. The user should provide a buffer of at least
++ *                        FLEX_BUFFER_SIZE bytes.
++ * @param flex_size       Output buffer size.
++ * @param error     [out] Error flag pointer that indicates whether the
++ *                        encoding was successful or not.
++ *
++ * @return Returns the number of bytes successfully written into the output
++ *         or zero otherwise.
++ */
++size_t
++tf_encode_flex_tone_only_msg_ex(uint64_t cap_code,
++	uint8_t *flex_pckt, size_t flex_size, int *error,
++	const struct tf_message_config *config)
++{
++	static const struct tf_message_type_config tone_config = {
++		.validator = NULL,
++		.creator   = create_tone_only_msg,
++		.max_chars = 0
++	};
++
++	return tf_encode_flex_packet_internal(NULL, cap_code, flex_pckt, flex_size,
++		error, &tone_config, config);
++}
++
++size_t
++tf_encode_flex_tone_only_msg(uint64_t cap_code,
++	uint8_t *flex_pckt, size_t flex_size, int *error)
++{
++	return tf_encode_flex_tone_only_msg_ex(cap_code, flex_pckt, flex_size,
++		error, NULL);
++}
++
++#if 0
++int main(void)
++{
++	uint8_t vec[FLEX_BUFFER_SIZE] = {0};
++	int error;
++	(void)tf_encode_flex_message(
++		"HACK THE PLANET", 1234567, vec, 800, &error);
++	return 0;
++}
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TINYFLEx_H */
