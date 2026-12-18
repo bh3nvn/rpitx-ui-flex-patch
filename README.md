@@ -1,87 +1,84 @@
-# rpitx-ui FLEX 功能补丁
+# rpitx-ui FLEX Patch
 
-给 rpitx-ui 增加 FLEX 协议支持（`piflex` 命令 + 包装脚本）。已对齐最新 rpitx-ui 源码（per-module CMakeLists + `rpitx::` 命名空间）。
+Adds FLEX protocol support to rpitx-ui (the `piflex` command + wrapper scripts). Aligned with the latest rpitx-ui source (per-module CMakeLists + `rpitx::` namespaces).
 
-## 对齐的上游版本
+## Aligned upstream version
 
-- 上游仓库：<https://github.com/IgrikXD/rpitx-ui>
-- 对齐 tag：`rpitx-ui-stable-1.64`（commit `eca4ee1`）
-- 同时兼容其后的 master commit `3e6fd4e`（`-Wall -Wextra` 等）
-- 已适配的上游变化：`rpitx::runtime` 命名空间与 `rpitx_runtime_utils` target（原 `realtime`）、
-  `ScopedCarrierPllLoopGains`（1.64 PLL 环路增益）、`TransmitterLock`、`installStopSignalHandlers`、
-  `rpitx::cli::secondsText`、`-Wall -Wextra -Wimplicit-fallthrough -Wtype-limits` 编译选项。
-- `flex.patch` 基于上述上游源码生成，请先 `git checkout rpitx-ui-stable-1.64`（或匹配的 commit）再应用。
+- Upstream repository: <https://github.com/IgrikXD/rpitx-ui>
+- Aligned tag: `rpitx-ui-stable-1.64` (commit `eca4ee1`)
+- Also compatible with the subsequent master commit `3e6fd4e` (`-Wall -Wextra`, etc.)
+- Upstream changes already adapted: `rpitx::runtime` namespace and `rpitx_runtime_utils` target (formerly `realtime`),
+  `ScopedCarrierPllLoopGains` (1.64 PLL loop gains), `TransmitterLock`, `installStopSignalHandlers`,
+  `rpitx::cli::secondsText`, and the `-Wall -Wextra -Wimplicit-fallthrough -Wtype-limits` compile options.
+- `flex.patch` was generated against the upstream source above; please `git checkout rpitx-ui-stable-1.64` (or the matching commit) before applying it.
 
-> 附：`src/piflex/tinyflex.h` 的 FLEX 编码器源自 [tinyflex](https://github.com/Theldus/tinyflex)（Unlicense）；
-> 补丁其余部分与上游 rpitx-ui 一致，采用 GPL-3.0。
+> Note: the FLEX encoder in `src/piflex/tinyflex.h` is derived from [tinyflex](https://github.com/Theldus/tinyflex) (Unlicense);
+> the rest of the patch, like upstream rpitx-ui, is GPL-3.0.
 
-## 文件
+## Files
 
-| 文件 | 说明 |
+| File | Description |
 |---|---|
-| `flex.patch` | rpitx-ui 的 git 补丁（新增 `src/piflex/` 4 个文件 + `src/CMakeLists.txt` 加一行 `add_subdirectory(piflex)`） |
-| `flex-ui.sh` | 发送消息的包装脚本（漫游/非漫游/SSID） |
-| `flex-cn.sh` | 中文寻呼脚本（GB2312 CG-ROM 编码，同样支持漫游/SSID） |
-| `flex_scan_frame.sh` | 按帧号扫码（每帧批量 21 个 capcode） |
-| `flex_scan_range.sh` | 按 capcode 范围扫码（自动按帧分组） |
+| `flex.patch` | git patch for rpitx-ui (adds 4 files under `src/piflex/` + one `add_subdirectory(piflex)` line in `src/CMakeLists.txt`) |
+| `flex-ui.sh` | message-sending wrapper (roaming / non-roaming / SSID) |
+| `flex-cn.sh` | Chinese paging script (GB2312 CG-ROM encoding, also supports roaming / SSID) |
+| `flex_scan_frame.sh` | scan by frame number (batch of 21 capcodes per frame) |
+| `flex_scan_range.sh` | scan by capcode range (automatically grouped by frame) |
 
-## 重新安装步骤
+## Installation
 
 ```bash
-# 1. 拿一份干净的 rpitx-ui（已 clone 则跳到第 2 步），并切到对齐的版本
+# 1. Get a clean copy of rpitx-ui (skip if already cloned) and check out the aligned version
 git clone https://github.com/IgrikXD/rpitx-ui
-cd rpitx-ui && git checkout rpitx-ui-stable-1.64   # 或 3e6fd4e
+cd rpitx-ui && git checkout rpitx-ui-stable-1.64   # or 3e6fd4e
 
-# 2. 打补丁
-cd rpitx-ui
+# 2. Apply the patch
 git apply /path/to/flex.patch
 
-# 3. 配置 + 编译 + 安装
-cmake -B build -S .
-cmake --build build -j
-sudo cmake --install build
+# 3. Build + install with the upstream install script (run from the rpitx-ui directory)
+./install.sh
 
-# 4. 把脚本放到方便的地方并加执行权限
+# 4. Install the scripts where convenient and make them executable
 install -m755 /path/to/flex-ui.sh ~/bin/flex-ui
 install -m755 /path/to/flex-cn.sh ~/bin/
 install -m755 /path/to/flex_scan_frame.sh ~/bin/
 install -m755 /path/to/flex_scan_range.sh ~/bin/
 ```
 
-## 快速使用
+## Quick start
 
 ```bash
-# 非漫游机（30B）：单帧，加 -e 保证收到
-flex-ui -f 278.0 -a <capcode> -i -e '消息内容'
+# Non-roaming pager (30B): single frame, add -e to ensure reception
+flex-ui -f 278.0 -a <capcode> -i -e 'message'
 
-# 漫游机（24B，NID）：10 帧 NID 预热 + 数据帧
-flex-ui -f 278.0 -a 143 -r -i -e -nid 2025479-7-7 '消息内容'
+# Roaming pager (24B, NID): 10 NID warm-up frames + data frame
+flex-ui -f 278.0 -a 143 -r -i -e -nid 2025479-7-7 'message'
 
-# 同频同播（SSID）：5 帧 SSID 预热 + 数据帧（NID 与 SSID 互斥，二选一）
-# 注意：-ssid 填发射机界面显示的值，脚本会自动做 LID/Zone 位序反转
-flex-ui -f 278.0 -a 22045 -r -i -e -ssid 460-197-00 '消息内容'
+# Simulcast (SSID): 5 SSID warm-up frames + data frame (NID and SSID are mutually exclusive, pick one)
+# Note: -ssid takes the value shown in the pager programming software; the script performs the LID/Zone bit-order swap automatically
+flex-ui -f 278.0 -a 22045 -r -i -e -ssid 460-197-00 'message'
 
-# 中文（flex-cn.sh，同样支持 -ssid / -nid / -r / -e）
+# Chinese (flex-cn.sh, also supports -ssid / -nid / -r / -e)
 flex-cn.sh -f 278.0 -a <capcode> -r -i -e -ssid 460-197-00 '你好'
 
-# 扫码找 capcode
-flex_scan_frame.sh 109                # 按帧号 109 扫
-flex_scan_range.sh 100 500            # 按 capcode 范围扫
+# Scan for capcode
+flex_scan_frame.sh 109                # scan by frame number 109
+flex_scan_range.sh 100 500            # scan capcode range 100-500
 ```
 
-## 关键参数
+## Key parameters
 
-- `-f` 频率（MHz 或 Hz）
-- `-a` capcode：短地址 1~1933312，信息服务中心 2009088~2029599，长地址 2101249~4297068542
-- `-r` 漫游（24B 漫游机加；30B 非漫游机不加）
-- `-i` 反极性（换两个音调）
-- `-e` 发送 ERS（紧急重同步；短突发建议加）
-- `-nid nid-mult-svc` 网络地址 / 乘数 / 服务区（漫游机用），如 `-nid 2028888-1-1`；mult/svc 可省略（默认 0）
-- `-T` NID Traffic Management Flag，默认 0xF（所有流量组）
-- `-ssid country-lid-zone` 同频同播系统 ID（Simulcast System ID）。**填发射机界面显示的值**（如 `460-197-00`），脚本自动做 LID/Zone 位序反转成 FLEX 编码值
+- `-f` frequency (MHz or Hz)
+- `-a` capcode: short address 1-1933312, information service 2009088-2029599, long address 2101249-4297068542
+- `-r` roaming (use for 24B roaming pagers; omit for 30B non-roaming pagers)
+- `-i` inverted polarity (swap the two tones)
+- `-e` send the ERS (Emergency Re-Synchronization) preamble (recommended for short bursts)
+- `-nid nid-mult-svc` network address / multiplier / service area (for roaming pagers), e.g. `-nid 2028888-1-1`; mult/svc may be omitted (default 0)
+- `-T` NID Traffic Management Flag, default 0xF (all traffic groups)
+- `-ssid country-lid-zone` Simulcast System ID, e.g. `-ssid 460-197-00`. **Enter the value shown in the pager programming software**; the script automatically performs the LID/Zone bit-order swap into the FLEX encoded value.
 
-> 说明：
-> - **非漫游机**：发 1 帧，加 `-e` 保证同步收到。
-> - **漫游机（NID）**：发 10 帧 NID 预热（数据帧前，跨 cycle 回绕）+ 1 帧数据，对齐市售发射器；capcode 与 NID 别落在同一帧。
-> - **同频同播（SSID）**：发 5 帧 SSID 预热 + 1 帧数据。结构：预热帧 = SSID1(LID+Zone) + SEC:ALN 填充；数据帧 = SSID1 + SSID2(Country+TMF) + 消息。SSID1 每帧都带，SSID2 只在数据帧带，TMF 固定 0xF。**NID 与 SSID 互斥，二选一**（市售发射器也是单独开）。
-> - **SSID 位序反转**：发射机界面把 LID/Zone 按「LID 高 9 位 + Zone 低 5 位」显示（如 197/0），而 FLEX 协议按「LID 低 9 位 + Zone 高 5 位」编码（160/12）。脚本自动转换，用户直接填界面值即可。
+> Notes:
+> - **Non-roaming pager**: sends 1 frame; add `-e` to ensure reception.
+> - **Roaming pager (NID)**: 10 NID warm-up frames (immediately before the data frame, wrapping around the cycle) + 1 data frame.
+> - **Simulcast (SSID)**: 5 SSID warm-up frames + 1 data frame. Layout: warm-up frames = SSID1 (LID+Zone) + SEC:ALN fill; data frame = SSID1 + SSID2 (Country+TMF) + message. SSID1 is carried in every frame, SSID2 only in the data frame; TMF is fixed at 0xF. **NID and SSID are mutually exclusive - choose one.**
+> - **SSID bit-order swap**: the pager programming software shows LID/Zone as "LID high 9 bits + Zone low 5 bits" (e.g. 197/0), while FLEX encodes "LID low 9 bits + Zone high 5 bits" (160/12). The script converts automatically; just enter the value from the programming software.
